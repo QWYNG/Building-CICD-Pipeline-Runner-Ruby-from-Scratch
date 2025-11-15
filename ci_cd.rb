@@ -6,11 +6,10 @@ class Job
   attr_reader :name, :image, :script, :stage
 
   def initialize(name:, config:)
-    config.transform_keys!(&:to_sym)
     @name = name
-    @image = config[:image] || 'ruby:latest'
-    @script = config[:script] || []
-    @stage = config[:stage] || 'test'
+    @image = config['image'] || 'ruby:latest'
+    @script = config['script'] || []
+    @stage = config['stage'] || 'test'
   end
 
   def inspect
@@ -40,9 +39,9 @@ class JobExecutor
       '-w', '/workspace',
       job.image,
       'sh', '-c', script
-    ].join(' ')
+    ]
 
-    Open3.popen2e(cmd) do |_stdin, stdout_stderr, wait_thread|
+    Open3.popen2e(*cmd) do |_stdin, stdout_stderr, wait_thread|
       stdout_stderr.each do |line|
         puts("[#{job.name}] #{line}")
       end
@@ -62,12 +61,13 @@ class JobExecutor
 end
 
 class Pipeline
-  attr_reader :config_file, :config, :jobs
+  attr_reader :config_file, :config, :jobs, :stages
 
   def initialize(config_file)
     @config_file = config_file
     @config = load_config
     @jobs = parse_jobs
+    @stages = @config['stages'] || ['test']
   end
 
   def load_config
@@ -84,26 +84,43 @@ class Pipeline
     jobs
   end
 
-  def run(workspace = '.')
-    puts "Starting pipeline from #{@config_file}"
-    puts 'Found {@jobs.size} jobs.'
-
-    executor = JobExecutor.new(workspace)
-
+  def group_jobs_by_stage
+    stage = Hash.new { |h, k| h[k] = [] }
     @jobs.each do |job|
-      success = executor.run(job)
-      unless success
-        puts "Pipeline stopped due to job failure: #{job.name}"
-        return false
-      end
+      stage[job.stage] << job
     end
 
+    stage
+  end
+
+  def run(workspace = '.')
+    puts "Starting pipeline from #{@config_file}"
+    puts "Pipeline Stages: #{@stages.join(' -> ')}"
+    puts "Found #{@jobs.size} jobs."
+
+    executor = JobExecutor.new(workspace)
+    stages_with_jobs = group_jobs_by_stage
+
+    @stages.each do |stage|
+      stage_jobs = stages_with_jobs[stage]
+      next if stage_jobs.empty?
+
+      puts "Stage: #{stage} - Running #{stage_jobs.size} job(s)"
+
+      stage_jobs.each do |job|
+        success = executor.run(job)
+        unless success
+          puts "Pipeline stopped due to job failure: #{job.name}"
+          return false
+        end
+      end
+    end
     puts 'Pipeline completed successfully.'
     true
   end
 end
 
-if ARGV.size < 1
+if ARGV.empty?
   puts 'Usage: ruby ci_cd.rb <config_file>'
   exit 1
 end

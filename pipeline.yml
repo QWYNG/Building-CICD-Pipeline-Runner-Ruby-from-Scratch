@@ -1,7 +1,27 @@
+stages:
+  - build
+  - test
+  - deploy
+
 build-job:
-  image: ruby:latest
+  stage: build
+  image: python:3.11
   script:
     - echo "Building application..."
-    - ruby --version
-    - gem install bundler
-    - echo "Build complete!"
+    - mkdir -p dist
+    - echo "v1.0.0" > dist/version.txt
+
+test-job:
+  stage: test
+  image: python:3.11
+  script:
+    - echo "Running tests..."
+    - python -c "print('All tests passed!')"
+
+deploy-job:
+  stage: deploy
+  image: alpine:latest
+  script:
+    - echo "Deploying application..."
+    - cat dist/version.txt
+    - echo "Deployment complete!"
