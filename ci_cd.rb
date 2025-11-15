@@ -1,0 +1,113 @@
+# frozen_string_literal: true
+
+require 'open3'
+
+class Job
+  attr_reader :name, :image, :script, :stage
+
+  def initialize(name:, config:)
+    config.transform_keys!(&:to_sym)
+    @name = name
+    @image = config[:image] || 'ruby:latest'
+    @script = config[:script] || []
+    @stage = config[:stage] || 'test'
+  end
+
+  def inspect
+    "Job: #{@name}, Stage: #{@stage}"
+  end
+end
+
+class JobExecutor
+  attr_reader :workspace
+
+  def initialize(workspace)
+    @workspace = workspace
+  end
+
+  def run(job)
+    puts('=' * 20)
+    puts("[#{job.name}] Starting job...")
+    puts("[#{job.name}] Using image: #{job.image}")
+    puts("[#{job.name}] Stage: #{job.stage}")
+    puts('=' * 20)
+
+    script = job.script.join(' && ')
+
+    cmd = [
+      'docker', 'run', '--rm',
+      '-v', "#{@workspace}:/workspace",
+      '-w', '/workspace',
+      job.image,
+      'sh', '-c', script
+    ].join(' ')
+
+    Open3.popen2e(cmd) do |_stdin, stdout_stderr, wait_thread|
+      stdout_stderr.each do |line|
+        puts("[#{job.name}] #{line}")
+      end
+
+      exit_status = wait_thread.value
+      if exit_status.success?
+        puts("[#{job.name}] Job completed successfully.")
+        return true
+      else
+        puts("[#{job.name}] Job failed with status: #{exit_status.exitstatus}")
+        return false
+      end
+    rescue Exception => e
+      puts("[#{job.name}] Error: #{e}")
+    end
+  end
+end
+
+class Pipeline
+  attr_reader :config_file, :config, :jobs
+
+  def initialize(config_file)
+    @config_file = config_file
+    @config = load_config
+    @jobs = parse_jobs
+  end
+
+  def load_config
+    require 'yaml'
+    YAML.load_file(@config_file)
+  end
+
+  def parse_jobs
+    jobs = []
+    @config.each do |job_name, job_config|
+      jobs << Job.new(name: job_name, config: job_config) if job_name != 'stages' && job_config.is_a?(Hash)
+    end
+
+    jobs
+  end
+
+  def run(workspace = '.')
+    puts "Starting pipeline from #{@config_file}"
+    puts 'Found {@jobs.size} jobs.'
+
+    executor = JobExecutor.new(workspace)
+
+    @jobs.each do |job|
+      success = executor.run(job)
+      unless success
+        puts "Pipeline stopped due to job failure: #{job.name}"
+        return false
+      end
+    end
+
+    puts 'Pipeline completed successfully.'
+    true
+  end
+end
+
+if ARGV.size < 1
+  puts 'Usage: ruby ci_cd.rb <config_file>'
+  exit 1
+end
+
+pipeline = Pipeline.new(ARGV[0])
+success = pipeline.run
+exit(success ? 0 : 1)

@@ -1,0 +1,7 @@
+build-job:
+  image: ruby:latest
+  script:
+    - echo "Building application..."
+    - ruby --version
+    - gem install bundler
+    - echo "Build complete!"
