@@ -1,27 +1,48 @@
-# pipeline.yml
 stages:
   - build
   - test
+  - deploy
 
-build-job:
+build-app:
   stage: build
   image: python:3.11
   script:
-    - echo "Building..."
-    - sleep 2
+    - echo "Building application..."
+    - mkdir -p dist
+    - echo "app-v1.0.0" > dist/app.txt
+    - echo "Build complete!"
+  artifacts:
+    paths:
+      - dist/
 
 unit-tests:
   stage: test
   image: python:3.11
+  needs:
+    - build-app
   script:
     - echo "Running unit tests..."
-    - sleep 3
-    - echo "Unit tests passed!"
+    - ls -la dist/
+    - cat dist/app.txt
+    - echo "Tests passed!"
 
 integration-tests:
   stage: test
   image: python:3.11
+  needs:
+    - build-app
   script:
     - echo "Running integration tests..."
-    - sleep 3
+    - cat dist/app.txt
     - echo "Integration tests passed!"
+
+deploy-prod:
+  stage: deploy
+  image: alpine:latest
+  needs:
+    - unit-tests
+    - integration-tests
+  script:
+    - echo "Deploying to production..."
+    - cat dist/app.txt
+    - echo "Deployed!"

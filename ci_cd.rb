@@ -1,15 +1,18 @@
 # frozen_string_literal: true
 
 require 'open3'
+require 'fileutils'
 
 class Job
-  attr_reader :name, :image, :script, :stage
+  attr_reader :name, :image, :script, :stage, :artifacts, :needs
 
   def initialize(name:, config:)
     @name = name
     @image = config['image'] || 'ruby:latest'
     @script = config['script'] || []
     @stage = config['stage'] || 'test'
+    @artifacts = (config['artifacts'] || {})['paths'] || []
+    @needs = config['needs'] || []
   end
 
   def inspect
@@ -17,19 +20,75 @@ class Job
   end
 end
 
+class ArtifactManager
+  def initialize(workspace)
+    @workspace = workspace
+    @artifact_dir = Pathname.new(@workspace) / 'artifacts'
+    Dir.mkdir(@artifact_dir) unless Dir.exist?(@artifact_dir)
+  end
+
+  def save_artifacts(job, artifact_paths)
+    return if artifact_paths.empty?
+
+    job_artifact_dir = @artifact_dir / job.name
+    Dir.mkdir(job_artifact_dir) unless Dir.exist?(job_artifact_dir)
+
+    artifact_paths.each do |path|
+      source_path = File.join(@workspace, path)
+
+      if File.exist?(source_path)
+        dest_path = File.join(job_artifact_dir, path)
+        system("cp -r #{source_path} #{dest_path}/")
+        puts("[#{job.name}] Saved artifact: #{path}")
+      else
+        puts("[#{job.name}] Warning: Artifact not found for saving: #{path}")
+      end
+    end
+  end
+
+  def load_artifacts(job_names)
+    job_names.each do |job_name|
+      job_artifact_dir = @artifact_dir / job_name
+      next unless Dir.exist?(job_artifact_dir)
+
+      Dir.glob("#{job_artifact_dir}/**/*").each do |artifact|
+        artifact_path = Pathname.new(artifact)
+        next if artifact_path.directory?
+
+        # relative_path = artifact_path.relative_path_from(job_artifact_dir)すると
+        # 'Pathname#relative_path_from': : can not access non-shareable objects in constant Pathname::SAME_PATHS by non-main ractor. (Ractor::IsolationError)can not access non-shareable objects in constant Pathname::SAME_PATHS by non-main ractor. (Ractor::IsolationError)
+        relative_path = artifact.delete_prefix("#{job_artifact_dir}/")
+        dest_path = File.join(@workspace, relative_path)
+
+        FileUtils.mkdir_p(File.dirname(dest_path))
+        FileUtils.cp(artifact, dest_path)
+        puts("[#{job_name}] Loaded artifact: #{relative_path}")
+      end
+    end
+  end
+
+  def cleanup
+    FileUtils.rm_rf(@artifact_dir) if @artifact_dir.exist?
+  end
+end
+
 class JobExecutor
   attr_reader :workspace
 
-  def initialize(workspace)
+  def initialize(workspace, artifact_manager)
     @workspace = workspace
+    @artifact_manager = artifact_manager
   end
 
   def run(job)
-    puts('=' * 20)
     puts("[#{job.name}] Starting job...")
+    if job.needs.any?
+      puts("[#{job.name}] Loading artifacts from dependencies: #{job.needs.join(', ')}")
+      @artifact_manager.load_artifacts(job.needs)
+    end
+
     puts("[#{job.name}] Using image: #{job.image}")
     puts("[#{job.name}] Stage: #{job.stage}")
-    puts('=' * 20)
 
     script = job.script.join(' && ')
 
@@ -48,6 +107,11 @@ class JobExecutor
 
       exit_status = wait_thread.value
       if exit_status.success?
+        if job.artifacts.any?
+          puts("[#{job.name}] Saving artifacts: #{job.artifacts.join(', ')}")
+          @artifact_manager.save_artifacts(job, job.artifacts)
+        end
+
         puts("[#{job.name}] Job completed successfully.")
         return true
       else
@@ -84,6 +148,39 @@ class Pipeline
     jobs
   end
 
+  def topological_sort(jobs)
+    execution_order = []
+    job_map = jobs.map { |job| [job.name, job] }.to_h
+    in_degree = jobs.map { |job| [job.name, 0] }.to_h
+    adjacency = Hash.new { |h, k| h[k] = [] }
+
+    jobs.each do |job|
+      job.needs.each do |dep|
+        adjacency[dep] << job.name if job_map.key?(dep)
+        in_degree[job.name] += 1 if job_map.key?(dep)
+      end
+    end
+
+    queue = in_degree.select { |_, degree| degree.zero? }.keys
+
+    while queue.any?
+      current = queue
+      execution_order << current.map { |job_name| job_map[job_name] }
+      queue = []
+
+      current.each do |job_name|
+        adjacency[job_name].each do |neighbor|
+          in_degree[neighbor] -= 1
+          queue << neighbor if in_degree[neighbor].zero?
+        end
+      end
+    end
+
+    raise 'Cyclic dependency detected in job definitions.' if execution_order.flatten.size != jobs.size
+
+    execution_order
+  end
+
   def group_jobs_by_stage
     stage = Hash.new { |h, k| h[k] = [] }
     @jobs.each do |job|
@@ -94,47 +191,61 @@ class Pipeline
   end
 
   def run(workspace = '.')
+    puts '=' * 40
     puts "Starting pipeline from #{@config_file}"
     puts "Pipeline Stages: #{@stages.join(' -> ')}"
     puts "Found #{@jobs.size} jobs."
+    puts '=' * 40
 
     stages_with_jobs = group_jobs_by_stage
+    pipeline_start = Time.now
+    artifact_manager = ArtifactManager.new(workspace)
 
     @stages.each do |stage|
       stage_jobs = stages_with_jobs[stage]
       next if stage_jobs.empty?
 
+      puts('=' * 40)
       puts "Stage: #{stage} - Running #{stage_jobs.size} job(s)"
+      puts('=' * 40)
 
-      if stage_jobs.size == 1
-        executor = JobExecutor.new(workspace)
-        success = executor.run(jobs[0])
-        unless success
-          puts "Pipeline stopped due to job failure: #{job.name}"
-          return false
-        end
-      else
+      begin
+        execution_batches = topological_sort(stage_jobs)
+      rescue StandardError => e
+        puts "Error in job dependencies: #{e.message}"
+        return false
+      end
+
+      execution_batches.map do |jobs|
         result_port = Ractor::Port.new
 
-        stage_jobs.map do |job|
-          Ractor.new(job, workspace, result_port) do |j, ws, result_port|
-            result_port << JobExecutor.new(ws).run(j)
+        jobs.each do |job|
+          Ractor.new(job, workspace, result_port, artifact_manager) do |j, ws, result_port, artifact_manager|
+            result_port << [j, JobExecutor.new(ws, artifact_manager).run(j)]
           end
         end
 
-        results = stage_jobs.size.times.map do
+        results = jobs.size.times.map do
           result_port.receive
         end
 
-        unless results.all?
-          puts "Pipeline stopped due to job failure in stage: #{stage}"
+        failed_jobs = results.reject { |_, success| success }
+        if failed_jobs.any?
+          puts "Jobs failed at stage #{stage}: #{failed_jobs.map { |j, _| j.name }.join(', ')}"
           return false
         end
       end
     end
 
+    puts('=' * 40)
     puts 'Pipeline completed successfully.'
+    puts "Total time: #{Time.now - pipeline_start} seconds"
+    puts "Jobs executed: #{@jobs.size}"
+    puts('=' * 40)
+
     true
+  ensure
+    artifact_manager.cleanup
   end
 end
 
