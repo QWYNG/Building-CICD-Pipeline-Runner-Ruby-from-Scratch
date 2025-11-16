@@ -3,16 +3,46 @@
 require 'open3'
 require 'fileutils'
 
-class Job
-  attr_reader :name, :image, :script, :stage, :artifacts, :needs
+def get_current_branch
+  result, status = Open3.capture2('git rev-parse --abbrev-ref HEAD')
+  if status.success?
+    result.strip
+  else
+    'unknown'
+  end
+rescue StandardError
+  'unknown'
+end
 
-  def initialize(name:, config:)
+def substitute_variables(text, variables)
+  variables.each do |key, value|
+    text = text.gsub("${#{key}}", value)
+  end
+
+  text
+end
+
+class Job
+  attr_reader :name, :image, :script, :stage, :artifacts, :needs, :only
+
+  def initialize(name:, config:, global_variables:)
     @name = name
     @image = config['image'] || 'ruby:latest'
     @script = config['script'] || []
     @stage = config['stage'] || 'test'
     @artifacts = (config['artifacts'] || {})['paths'] || []
     @needs = config['needs'] || []
+    @only = config['only'] || []
+
+    variables = global_variables || {}
+    @image = substitute_variables(@image, variables)
+    @script = @script.map { |line| substitute_variables(line, variables) }
+  end
+
+  def should_run?(branch)
+    return true if @only.empty?
+
+    @only.include?(branch)
   end
 
   def inspect
@@ -130,8 +160,10 @@ class Pipeline
   def initialize(config_file)
     @config_file = config_file
     @config = load_config
-    @jobs = parse_jobs
+    @variables = @config['variables'] || {}
     @stages = @config['stages'] || ['test']
+    @current_branch = get_current_branch
+    @jobs = parse_jobs
   end
 
   def load_config
@@ -142,7 +174,10 @@ class Pipeline
   def parse_jobs
     jobs = []
     @config.each do |job_name, job_config|
-      jobs << Job.new(name: job_name, config: job_config) if job_name != 'stages' && job_config.is_a?(Hash)
+      if job_name != 'stages' && job_name != 'variables' && job_config.is_a?(Hash)
+        jobs << Job.new(name: job_name, config: job_config,
+                        global_variables: @variables)
+      end
     end
 
     jobs
@@ -182,12 +217,12 @@ class Pipeline
   end
 
   def group_jobs_by_stage
-    stage = Hash.new { |h, k| h[k] = [] }
+    stages = Hash.new { |h, k| h[k] = [] }
     @jobs.each do |job|
-      stage[job.stage] << job
+      stages[job.stage] << job if job.should_run?(get_current_branch)
     end
 
-    stage
+    stages
   end
 
   def run(workspace = '.')

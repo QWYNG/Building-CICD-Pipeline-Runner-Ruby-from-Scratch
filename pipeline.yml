@@ -1,48 +1,49 @@
 stages:
-  - build
   - test
+  - build
   - deploy
 
-build-app:
-  stage: build
-  image: python:3.11
+variables:
+  PYTHON_VERSION: "3.11"
+
+lint-code:
+  stage: test
+  image: python:${PYTHON_VERSION}
   script:
-    - echo "Building application..."
+    - echo "Linting code..."
+    - python -m py_compile src/*.py
+    - echo "Lint passed!"
+
+unit-tests:
+  stage: test
+  image: python:${PYTHON_VERSION}
+  script:
+    - echo "Running unit tests..."
+    - python tests/test_calculator.py
+    - echo "Tests passed!"
+
+build-package:
+  stage: build
+  image: python:${PYTHON_VERSION}
+  needs:
+    - lint-code
+    - unit-tests
+  script:
+    - echo "Building package..."
     - mkdir -p dist
-    - echo "app-v1.0.0" > dist/app.txt
-    - echo "Build complete!"
+    - cp -r src dist/
+    - echo "v1.0.0" > dist/VERSION
   artifacts:
     paths:
       - dist/
 
-unit-tests:
-  stage: test
-  image: python:3.11
-  needs:
-    - build-app
-  script:
-    - echo "Running unit tests..."
-    - ls -la dist/
-    - cat dist/app.txt
-    - echo "Tests passed!"
-
-integration-tests:
-  stage: test
-  image: python:3.11
-  needs:
-    - build-app
-  script:
-    - echo "Running integration tests..."
-    - cat dist/app.txt
-    - echo "Integration tests passed!"
-
-deploy-prod:
+deploy-app:
   stage: deploy
   image: alpine:latest
   needs:
-    - unit-tests
-    - integration-tests
+    - build-package
   script:
-    - echo "Deploying to production..."
-    - cat dist/app.txt
-    - echo "Deployed!"
+    - echo "Deploying application..."
+    - ls -la dist/
+    - cat dist/VERSION
+    - echo "Deployment complete!"
