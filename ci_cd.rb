@@ -98,7 +98,6 @@ class Pipeline
     puts "Pipeline Stages: #{@stages.join(' -> ')}"
     puts "Found #{@jobs.size} jobs."
 
-    executor = JobExecutor.new(workspace)
     stages_with_jobs = group_jobs_by_stage
 
     @stages.each do |stage|
@@ -107,14 +106,33 @@ class Pipeline
 
       puts "Stage: #{stage} - Running #{stage_jobs.size} job(s)"
 
-      stage_jobs.each do |job|
-        success = executor.run(job)
+      if stage_jobs.size == 1
+        executor = JobExecutor.new(workspace)
+        success = executor.run(jobs[0])
         unless success
           puts "Pipeline stopped due to job failure: #{job.name}"
           return false
         end
+      else
+        result_port = Ractor::Port.new
+
+        stage_jobs.map do |job|
+          Ractor.new(job, workspace, result_port) do |j, ws, result_port|
+            result_port << JobExecutor.new(ws).run(j)
+          end
+        end
+
+        results = stage_jobs.size.times.map do
+          result_port.receive
+        end
+
+        unless results.all?
+          puts "Pipeline stopped due to job failure in stage: #{stage}"
+          return false
+        end
       end
     end
+
     puts 'Pipeline completed successfully.'
     true
   end

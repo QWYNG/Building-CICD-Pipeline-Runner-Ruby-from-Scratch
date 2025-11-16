@@ -1,27 +1,27 @@
+# pipeline.yml
 stages:
   - build
   - test
-  - deploy
 
 build-job:
   stage: build
   image: python:3.11
   script:
-    - echo "Building application..."
-    - mkdir -p dist
-    - echo "v1.0.0" > dist/version.txt
+    - echo "Building..."
+    - sleep 2
 
-test-job:
+unit-tests:
   stage: test
   image: python:3.11
   script:
-    - echo "Running tests..."
-    - python -c "print('All tests passed!')"
+    - echo "Running unit tests..."
+    - sleep 3
+    - echo "Unit tests passed!"
 
-deploy-job:
-  stage: deploy
-  image: alpine:latest
+integration-tests:
+  stage: test
+  image: python:3.11
   script:
-    - echo "Deploying application..."
-    - cat dist/version.txt
-    - echo "Deployment complete!"
+    - echo "Running integration tests..."
+    - sleep 3
+    - echo "Integration tests passed!"
